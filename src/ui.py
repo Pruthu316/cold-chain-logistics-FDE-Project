@@ -21,8 +21,8 @@ if str(project_root) not in sys.path:
 
 load_dotenv(project_root / ".env")
 
-# Import the compiled graph and tools list dynamically
-from src.orchestrator import fde_agent
+# Import the compiled graph and Gemini content-block flattener
+from src.orchestrator import fde_agent, message_text
 
 # ==========================================
 # 2. SQL CREDENTIALS MAPPING FROM .ENV
@@ -50,6 +50,7 @@ log_engine = create_engine(f"mssql+pyodbc:///?odbc_connect={log_params}")
 def write_audit_log(session_id, node_name, tool_name, content):
     """Silently writes agent execution traces to the SQL audit table using agent permissions."""
     try:
+        clean_content = content if isinstance(content, str) else message_text(content)
         with log_engine.connect() as conn:
             conn.execute(text("""
                 INSERT INTO FDE_VIEWS.AgentAuditLog (SessionID, NodeExecuted, ToolName, Content)
@@ -58,7 +59,7 @@ def write_audit_log(session_id, node_name, tool_name, content):
                 "session_id": session_id,
                 "node_name": node_name,
                 "tool_name": tool_name,
-                "content": content
+                "content": clean_content
             })
             conn.commit()
     except Exception as e:
@@ -99,13 +100,14 @@ thread_config = {"configurable": {"thread_id": st.session_state.thread_id}}
 with st.sidebar:
     st.image(str(script_dir / "image_L25X5q.png") if (script_dir / "image_L25X5q.png").exists() else "https://cdn-icons-png.flaticon.com/512/2830/2830305.png", width=65)
     st.title("FDE Command Center")
-    
+
     app_mode = st.radio("System Mode", ["🧊 Dispatch Console", "🛡️ Security & Audit Logs"])
-    
+
     st.markdown("---")
     st.caption(f"Session Token: `{st.session_state.thread_id[:8]}...`")
-    st.markdown(f"**Reasoning Architecture:** `{os.getenv('Agent_llm', 'DEEPSEEK')}`")
-    
+    active_llm = os.getenv("Agent_llm", "DEEPSEEK").split("#")[0].strip().upper()
+    st.markdown(f"**Reasoning Architecture:** `{active_llm}`")
+
     st.markdown("---")
     if st.button("🗑️ Purge Dispatch Workspace Session", use_container_width=True):
         st.session_state.ui_messages = []
@@ -134,86 +136,91 @@ if app_mode == "🧊 Dispatch Console":
                     elif trace["type"] == "tool_output":
                         with st.expander(f"📤 View Raw Output ({trace['name']})", expanded=False):
                             st.code(trace["content"], language="text")
-            st.markdown(entry["content"])
+            st.markdown(message_text(entry["content"]))
 
     if user_input := st.chat_input("Query fleet telemetry, corridor updates, or compliance thresholds..."):
-        
+
         st.session_state.ui_messages.append({"role": "user", "content": user_input})
         with st.chat_message("user", avatar="👤"):
             st.markdown(user_input)
 
         with st.chat_message("assistant", avatar="🤖"):
             final_response = ""
-            current_traces = [] 
-            
+            current_traces = []
+
             with st.status("🧠 Initializing Core Reasoner Node...", expanded=True) as status:
                 events = fde_agent.stream(
-                    {"messages": [HumanMessage(content=user_input)]}, 
+                    {"messages": [HumanMessage(content=user_input)]},
                     config=thread_config,
                     stream_mode="updates"
                 )
-                
+
                 for event in events:
                     for node_name, node_state in event.items():
-                        
+
                         if node_name == "reasoner":
                             latest_msg = node_state["messages"][-1]
-                            
+                            has_tool_calls = bool(getattr(latest_msg, "tool_calls", None))
+                            text_content = message_text(latest_msg.content).strip() if latest_msg.content else ""
+
                             # A. Intercept Tool Call Requests (Inputs)
-                            if hasattr(latest_msg, "tool_calls") and latest_msg.tool_calls:
+                            if has_tool_calls:
                                 status.update(label="🧠 Agent generated tool parameters...")
+                                if text_content:
+                                    st.markdown(text_content)
                                 for tool_call in latest_msg.tool_calls:
                                     st.markdown(f"**⚡ Intent Recognized:** `{tool_call['name']}`")
                                     with st.expander(f"📥 View Generated Input ({tool_call['name']})", expanded=False):
-                                        st.json(tool_call['args'])
-                                    
+                                        st.json(tool_call["args"])
+
                                     current_traces.append({
                                         "type": "tool_input",
-                                        "name": tool_call['name'],
-                                        "args": tool_call['args']
+                                        "name": tool_call["name"],
+                                        "args": tool_call["args"]
                                     })
-                                    
+
                                     write_audit_log(
                                         session_id=st.session_state.thread_id,
                                         node_name="reasoner",
-                                        tool_name=tool_call['name'],
-                                        content=json.dumps(tool_call['args'])
+                                        tool_name=tool_call["name"],
+                                        content=json.dumps(tool_call["args"])
                                     )
-                            
-                            # B. Intercept Final Generation
-                            if latest_msg.content:
-                                final_response = latest_msg.content
+
+                            # B. Intercept Final Generation (clean Markdown string)
+                            elif text_content:
+                                final_response = text_content
                                 status.update(label="📝 Generating Operational Resolution Report...")
-                                
+
                                 write_audit_log(
                                     session_id=st.session_state.thread_id,
                                     node_name="reasoner_final",
                                     tool_name="LLM Text Synthesis",
                                     content=final_response
                                 )
-                                
+
                         elif node_name == "tools":
                             status.update(label="🔧 Executing Enterprise Subsystem Tools...")
                             for msg in node_state.get("messages", []):
                                 if isinstance(msg, ToolMessage):
+                                    tool_output = message_text(msg.content)
                                     with st.expander(f"📤 View Raw Output ({msg.name})", expanded=False):
-                                        st.code(msg.content, language="text")
-                                        
+                                        st.code(tool_output, language="text")
+
                                     current_traces.append({
                                         "type": "tool_output",
                                         "name": msg.name,
-                                        "content": msg.content
+                                        "content": tool_output
                                     })
-                                    
+
                                     write_audit_log(
                                         session_id=st.session_state.thread_id,
                                         node_name="tools",
                                         tool_name=msg.name,
-                                        content=msg.content
+                                        content=tool_output
                                     )
-                
+
                 status.update(label="Incident Matrix Evaluation Complete", state="complete", expanded=False)
-                
+
             if final_response:
                 st.markdown(final_response)
                 st.session_state.ui_messages.append({
@@ -232,23 +239,23 @@ elif app_mode == "🛡️ Security & Audit Logs":
     # ------------------------------------------
     st.title("🛡️ Enterprise Agent Audit Trail")
     st.caption("Secure database inspection of FDE_VIEWS.AgentAuditLog")
-    
+
     st.markdown("### Database Authorization Gate")
     st.markdown("Enter high-privilege administrative credentials (defined in `.env` as `SQL_ADMIN_USER`) to query audit logs.")
-    
+
     with st.form("admin_auth_form"):
         col1, col2 = st.columns(2)
         with col1:
             input_user = st.text_input("Admin Username", value=os.getenv("SQL_ADMIN_USER", ""))
         with col2:
             input_pass = st.text_input("Admin Password", type="password", value="")
-            
+
         submit_admin = st.form_submit_button("Authenticate & Load Logs", use_container_width=True)
 
     if submit_admin:
         expected_admin_user = os.getenv("SQL_ADMIN_USER")
         expected_admin_pass = os.getenv("SQL_ADMIN_PASSWORD")
-        
+
         if input_user == expected_admin_user and input_pass == expected_admin_pass:
             try:
                 # Build an isolated admin connection string for viewing data
@@ -262,7 +269,7 @@ elif app_mode == "🛡️ Security & Audit Logs":
                     "TrustServerCertificate=yes;"
                 )
                 admin_engine = create_engine(f"mssql+pyodbc:///?odbc_connect={admin_params}")
-                
+
                 with admin_engine.connect() as conn:
                     query = """
                         SELECT LogID, Timestamp, SessionID, NodeExecuted, ToolName, Content 
@@ -270,9 +277,9 @@ elif app_mode == "🛡️ Security & Audit Logs":
                         ORDER BY Timestamp DESC
                     """
                     df = pd.read_sql(query, conn)
-                
+
                 st.success("✅ Authenticated successfully as Admin.")
-                
+
                 if not df.empty:
                     st.dataframe(
                         df,
@@ -290,7 +297,7 @@ elif app_mode == "🛡️ Security & Audit Logs":
                     )
                 else:
                     st.info("No audit logs found in the database. Run a query in the Dispatch Console first.")
-                    
+
             except Exception as e:
                 st.error(f"Database Query Failed: {e}")
         else:
